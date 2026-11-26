@@ -1,5 +1,6 @@
 # Table of Contents
 
+- [Unreleased](#unreleased)
 - [2.7.1](#271)
 - [2.7.0](#270)
 - [2.6.1](#261)
@@ -16,6 +17,17 @@
 - [2.0.0](#200)
 - [1.0.1](#101)
 - [1.0.0](#100)
+
+## Unreleased
+
+- Integrate upstream 2.8.0: separate L1 instances by name and shared zone,
+  and delimit the instance name in shared data and lock keys. Existing L2
+  entries are no longer read; allow for a cold cache at rollout. `renew()`
+  uses the same namespace and lock as `get()` and `delete()`.
+- Serialize deletion with the callback lock, with best-effort deletion on
+  lock timeout. Reject `purge()` when the data and callback locks share a zone.
+- Mark failed IPC insertions as lost for workers starting later. Retain
+  bounded scanning of missing events and L1 recovery on poll timeout.
 
 ## [2.7.1]
 

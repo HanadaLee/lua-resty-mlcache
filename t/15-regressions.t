@@ -62,7 +62,7 @@ ok
                 assert(data == expected and err == nil and ttl == 10, err)
                 assert(cache:get("key") == expected)
                 local other = expected == nil and cache.dict or cache.dict_miss
-                assert(other:get("renewkey") == nil)
+                assert(other:get("renew\0key") == nil)
             end
             ngx.say("ok")
         }
@@ -94,7 +94,7 @@ ok
             end)
             assert(err == nil and level == 4, err)
             assert(value.value == "raw")
-            assert(buffer.decode(cache.dict:get("resurrectkey")) == "raw")
+            assert(buffer.decode(cache.dict:get("resurrect\0key")) == "raw")
             cache.lru:flush_all()
             value, err, level = cache:get("key")
             assert(value.value == "raw" and err == nil and level == 4)
@@ -172,7 +172,7 @@ ok
             assert(cache:update())
             assert(cache:get("key") == "old")
             -- Another worker updates L2, but its invalidation is lost.
-            assert(cache.dict:set("lostkey", buffer.encode("new"), 10))
+            assert(cache.dict:set("lost\0key", buffer.encode("new"), 10))
             assert(ngx.shared.ipc_shm:incr("lua-resty-ipc:index", 1))
             local ok, err = cache:update(0.001)
             assert(ok == nil and err == "could not poll ipc events: timeout")
@@ -202,6 +202,69 @@ ok
             local ok, err = pcall(cache.get_bulk, cache, bulk)
             assert(not ok and err:find("custom options error", 1, true), err)
             assert(not err:find("concatenate", 1, true), err)
+            ngx.say("ok")
+        }
+    }
+--- response_body
+ok
+--- no_error_log
+[error]
+
+=== TEST 8: renew and delete serialize on the same isolated key
+--- config
+    location /t {
+        content_by_lua_block {
+            local mlcache = require "resty.mlcache"
+            local semaphore = require "ngx.semaphore"
+            local opts = { ipc_shm = "ipc_shm", shm_locks = "locks_shm" }
+            local first = assert(mlcache.new("a", "cache_shm", opts))
+            local other = assert(mlcache.new("ab", "cache_shm", opts))
+            assert(other:set("c", nil, "untouched"))
+            local entered = assert(semaphore.new())
+            local resume = assert(semaphore.new())
+            local writer = ngx.thread.spawn(function()
+                return first:renew("bc", nil, function()
+                    entered:post()
+                    assert(resume:wait(1))
+                    return "refreshed"
+                end)
+            end)
+            assert(entered:wait(1))
+            local deletion = ngx.thread.spawn(function()
+                return first:delete("bc")
+            end)
+            resume:post()
+            local ok, value = ngx.thread.wait(writer)
+            assert(ok and value == "refreshed")
+            local done, deleted = ngx.thread.wait(deletion)
+            assert(done and deleted)
+            local v, err, hit = first:get("bc")
+            assert(v == nil and err == nil and hit == -1)
+            other.lru:delete("c")
+            assert(other:get("c") == "untouched")
+            ngx.say("ok")
+        }
+    }
+--- response_body
+ok
+--- no_error_log
+[error]
+
+=== TEST 9: delete releases its callback lock on either shared dictionary error
+--- config
+    location /t {
+        content_by_lua_block {
+            local cache = assert(require("resty.mlcache").new("fail", "cache_shm", {
+                shm_miss = "cache_shm_miss", shm_locks = "locks_shm", ipc_shm = "ipc_shm",
+            }))
+            for _, which in ipairs({ "dict", "dict_miss" }) do
+                local real = cache[which]
+                cache[which] = { delete = function() return nil, "test failure" end }
+                local ok, err = cache:delete("key")
+                cache[which] = real
+                assert(not ok and err == "could not delete from shm: test failure")
+                assert(not ngx.shared.locks_shm:get("lua-resty-mlcache:lock:fail\0key"))
+            end
             ngx.say("ok")
         }
     }

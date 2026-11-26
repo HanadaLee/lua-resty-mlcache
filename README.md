@@ -83,6 +83,7 @@ This library has been presented at **OpenResty Con 2018**.  See the
     - [delete](#delete)
     - [purge](#purge)
     - [update](#update)
+- [Sizing the shared memory zones](#sizing-the-shared-memory-zones)
 - [Resources](#resources)
 - [Changelog](#changelog)
 - [License](#license)
@@ -162,15 +163,10 @@ CI runs the full Test::Nginx suite against the official OpenResty Ubuntu package
 
 # Installation
 
-This fork retains Kong's binary L2 format and `renew()` extension. Upstream
-historical tags identify upstream code and do not contain these extensions.
-
-
-Clone the versioned fork:
+Clone the library:
 
 ```sh
-git clone --depth=1 --branch 2.7.1 \
-    https://git.hanada.info/hanada/lua-resty-mlcache.git
+git clone --depth=1 https://git.hanada.info/hanada/lua-resty-mlcache.git
 ```
 
 Once you have a local copy of this module's `lib/` directory, add it to your
@@ -193,8 +189,8 @@ describing the error.
 
 The first argument `name` is an arbitrary name of your choosing for this cache,
 and must be a string. Each mlcache instance namespaces the values it holds
-according to its name, so several instances with the same name will
-share the same data.
+according to its name. Instances share the default L1 only when both
+the name and shared memory zone match.
 
 The second argument `shm` is the name of the `lua_shared_dict` shared memory
 zone. Several instances of mlcache can use the same shm (values will be
@@ -243,7 +239,9 @@ holding the desired options for this instance. The possible options are:
   callbacks) purges the oldest 30 accessed items. These purged items are most
   likely to be previously (and valuable) cached values. By isolating locks in a
   separate shared dict, workloads experiencing cache churning can mitigate this
-  effect.
+  effect. Size it generously: if a lock cannot be created (`no memory`),
+  `get()` returns an error instead of running the L3 callback. See
+  [Sizing the shared memory zones](#sizing-the-shared-memory-zones).
 - `resty_lock_opts`: _optional_ table. Options for [lua-resty-lock] instances.
   When mlcache runs the L3 callback, it uses lua-resty-lock to ensure that a
   single worker runs the provided callback.
@@ -254,6 +252,7 @@ holding the desired options for this instance. The possible options are:
   library, and you can enable it by specifying a dedicated `lua_shared_dict` in
   this option. Several mlcache instances can use the same shared dict (events
   will be namespaced), but no other actor than mlcache should tamper with it.
+  See [Sizing the shared memory zones](#sizing-the-shared-memory-zones).
 - `ipc`: _optional_ table. Like the above `ipc_shm` option, but lets you use
   the IPC library of your choice to propagate inter-worker events.
 - `l1_serializer`: _optional_ function. Its signature and accepted values are
@@ -849,6 +848,10 @@ updates the L2 cache with the fresh value, other workers will rely on
 [update()](#update) to poll the invalidation event and invalidate their L1
 cache, which will make them fetch the (fresh) value in L2.
 
+The local L1 and L2 are updated before the invalidation is broadcast. If
+broadcasting fails, the method returns an error without rolling back the
+local update. Other workers can keep serving their cached values.
+
 **See:** [update()](#update)
 
 [Back to TOC](#table-of-contents)
@@ -865,6 +868,14 @@ The first and only argument `key` is the string at which the value is stored.
 On success, the first return value will be `true`.
 
 On failure, this method returns `nil` and a string describing the error.
+
+**Note:** `delete()` holds the same lock as the L3 callback for this key,
+so a concurrent callback refreshing the value is serialized with the
+deletion: it either completes before the value is deleted, or runs after
+the deletion completes (and its fresh value is not spuriously deleted).
+If a callback holds the lock, `delete()` waits up to the timeout configured
+via `opts.resty_lock_opts.timeout` (5000ms by default), and then proceeds
+with the deletion anyway.
 
 **Note:** by its nature, `delete()` requires that other instances of mlcache
 (from other workers) refresh their L1 cache. If `delete()` is called from a
@@ -889,9 +900,14 @@ This method recycles the lua-resty-lrucache instance, and calls
 
 The first and only argument `flush_expired` is optional, but if given `true`,
 this method will also call
-[ngx.shared.DICT:flush_expired](https://github.com/openresty/lua-nginx-module#ngxshareddictflush_expired)
+[ngx.shared.DICT:flush_expired](https://github.com/openresty/lua-nginx-module#ngxsharedictflush_expired)
 (with no arguments). This is useful to release memory claimed by the L2 (shm)
 cache if needed.
+
+`purge()` flushes the entire `shm` and `shm_miss` zones, including values
+from other instances that share them. Set `shm_locks` to a separate zone:
+`purge()` refuses to flush a zone containing callback locks. See
+[Sizing the shared memory zones](#sizing-the-shared-memory-zones).
 
 On success, the first return value will be `true`.
 
@@ -944,9 +960,17 @@ values were evicted by another worker) will `get()` access the L2 or L3 cache
 `n` times. Subsequent requests will then hit the best case scenario again,
 because `get()` populated the L1 cache.
 
-For example, if your workers make use of [set()](#set), [delete()](#delete), or
-[purge()](#purge) anywhere in your application, call `update()` at the entrance
-of your hot code path, before using `get()`:
+**Note:** event propagation is best-effort: if `update()` returns an error
+(for example a `timeout`), some invalidation events may not have been
+processed yet by this worker, which will keep serving its current L1 values
+until the next successful `update()`.
+
+Two patterns are supported to call `update()`:
+
+**Once per request**, at the entrance of the hot code path, before the first
+`get()` call. Each request sees a consistent view of the L1 cache: invalidations
+are applied at most once per request, and the whole request is served from L1 in
+the best case (single shm access).
 
 ```
 http {
@@ -968,7 +992,7 @@ http {
             local value, err = cache:get("key_1", nil, cb1)
 
             -- L1/L2/L3 lookup (best case: L1)
-            local other_value, err = cache:get(key_2", nil, cb2)
+            local other_value, err = cache:get("key_2", nil, cb2)
 
             -- value and other_value are up-to-date because:
             -- either they were not stale and directly came from L1 (best case scenario)
@@ -1009,8 +1033,38 @@ http {
 }
 ```
 
+**From a repeating background timer**, started in
+[init_worker_by_lua](https://github.com/openresty/lua-nginx-module#init_worker_by_lua).
+Suitable for hot paths that must not pay the `update()` shm access (however
+small) or be refreshed more often, at the cost of serving values invalidated
+after the last timer tick until the next one.
+
+```
+init_worker_by_lua_block {
+    local mlcache = require "resty.mlcache"
+
+    local cache = assert(mlcache.new("my_cache", "cache_shm", {
+        ipc_shm = "ipc_shm",
+    }))
+
+    local ok, err = ngx.timer.every(0.3, function(premature)
+        if premature then
+            return
+        end
+
+        assert(cache:update())
+    end)
+    if not ok then
+        error("failed to create timer: " .. err)
+    end
+}
+```
+
+With this pattern, do not call `update()` in the request handler. Workers using
+it serve stale values for at most one timer period after an invalidation.
+
 **Note:** you **do not** need to call `update()` to refresh your workers if
-they never call `set()`,  `delete()`, or `purge()`. When workers only rely on
+they never call `set()`, `delete()`, or `purge()`. When workers only rely on
 `get()`, values expire naturally from the L1/L2 caches according to their TTL.
 
 **Note bis:** this library was built with the intent to use a better solution
@@ -1019,6 +1073,22 @@ this library, if an IPC library can avoid the polling approach, so will this
 library. `update()` is only a necessary evil due to today's Nginx/OpenResty
 "limitations". You can however use your own IPC library by use of the
 `opts.ipc` option when creating your mlcache instance.
+
+[Back to TOC](#table-of-contents)
+
+# Sizing the shared memory zones
+
+Size `shm` and optional `shm_miss` for the number of live keys and the
+binary size of their values. Each entry also costs the instance name, one
+separator byte, the key and the shared dictionary's own metadata. The slab
+allocator rounds allocations to size classes. Measure with representative
+keys and values rather than assuming a fixed cost per item.
+
+Size `shm_locks` for concurrent callbacks across workers, including bursts,
+and `ipc_shm` for the events produced between polls by the slowest worker.
+A full data zone can evict live values; a full IPC zone can lose
+invalidations. Use `ngx.shared.DICT:free_space()` together with eviction
+and cache-hit observations under load.
 
 [Back to TOC](#table-of-contents)
 
