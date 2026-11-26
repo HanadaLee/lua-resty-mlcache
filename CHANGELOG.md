@@ -1,6 +1,6 @@
 # Table of Contents
 
-- [Unreleased](#unreleased)
+- [2.8.0](#280)
 - [2.7.1](#271)
 - [2.7.0](#270)
 - [2.6.1](#261)
@@ -18,7 +18,9 @@
 - [1.0.1](#101)
 - [1.0.0](#100)
 
-## Unreleased
+## [2.8.0]
+
+> Released on: 2026/11/27
 
 - Integrate upstream 2.8.0: separate L1 instances by name and shared zone,
   and delimit the instance name in shared data and lock keys. Existing L2
@@ -336,4 +338,5 @@ Initial release.
 [1.0.1]: https://github.com/thibaultcha/lua-resty-mlcache/compare/1.0.0...1.0.1
 [1.0.0]: https://github.com/thibaultcha/lua-resty-mlcache/tree/1.0.0
 
+[2.8.0]: https://github.com/HanadaLee/lua-resty-mlcache/compare/2.7.1...2.8.0
 [2.7.1]: https://github.com/HanadaLee/lua-resty-mlcache/releases/tag/2.7.1
