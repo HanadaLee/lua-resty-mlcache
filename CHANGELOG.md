@@ -1,5 +1,6 @@
 # Table of Contents
 
+- [2.8.1](#281)
 - [2.8.0](#280)
 - [2.7.1](#271)
 - [2.7.0](#270)
@@ -17,6 +18,14 @@
 - [2.0.0](#200)
 - [1.0.1](#101)
 - [1.0.0](#100)
+
+## [2.8.1]
+
+> Released on: 2026/12/27
+
+- Wrap `string.buffer` serialization and deserialization in `pcall` across L2
+  read, write, `renew()`, and `peek()` paths.
+- Release callback locks before raising type errors for uncacheable Lua values.
 
 ## [2.8.0]
 
@@ -338,5 +347,6 @@ Initial release.
 [1.0.1]: https://github.com/thibaultcha/lua-resty-mlcache/compare/1.0.0...1.0.1
 [1.0.0]: https://github.com/thibaultcha/lua-resty-mlcache/tree/1.0.0
 
+[2.8.1]: https://github.com/HanadaLee/lua-resty-mlcache/compare/2.8.0...2.8.1
 [2.8.0]: https://github.com/HanadaLee/lua-resty-mlcache/compare/2.7.1...2.8.0
 [2.7.1]: https://github.com/HanadaLee/lua-resty-mlcache/releases/tag/2.7.1

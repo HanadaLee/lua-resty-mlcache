@@ -1,8 +1,8 @@
 package = "lua-resty-mlcache"
-version = "2.8.0-1"
+version = "2.8.1-1"
 source = {
   url = "git+https://git.hanada.info/hanada/lua-resty-mlcache.git",
-  tag = "2.8.0"
+  tag = "2.8.1"
 }
 description = {
   summary  = "Layered caching library for OpenResty",
