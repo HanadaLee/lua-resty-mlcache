@@ -372,15 +372,10 @@ end
 
 local function set_shm(self, shm_key, value, ttl, neg_ttl, flags, shm_set_tries,
                        throw_no_mem)
-    local t = type(value)
-    if not TYPES_SUPPORTED[t] then
-        -- Keep the original type restrictions despite string.buffer's support.
-        error("cannot cache value of type " .. t)
-    end
-
-    local shm_value, err = encode(value)
-    if not shm_value then
-        return nil, err
+    local encoded, shm_value = pcall(encode, value)
+    if not encoded then
+        return nil, "could not serialize value for lua_shared_dict: " ..
+                    tostring(shm_value)
     end
 
     local shm = self.shm
@@ -454,7 +449,19 @@ local function del_shm(self, shm_key, value)
 end
 
 local function set_shm_set_lru(self, key, shm_key, value, ttl, neg_ttl, flags,
-                               shm_set_tries, l1_serializer, throw_no_mem)
+                               shm_set_tries, l1_serializer, throw_no_mem, lock)
+
+    local t = type(value)
+    if not TYPES_SUPPORTED[t] then
+        -- Preserve the public type error without leaving a callback locked.
+        if lock then
+            local ok, err = lock:unlock()
+            if not ok and err ~= "unlocked" then
+                error("could not unlock callback: " .. err)
+            end
+        end
+        error("cannot cache value of type " .. t)
+    end
 
     local ok, err = set_shm(self, shm_key, value, ttl, neg_ttl, flags,
                             shm_set_tries, throw_no_mem)
@@ -469,6 +476,17 @@ local function set_shm_set_lru(self, key, shm_key, value, ttl, neg_ttl, flags,
     end
 
     return ok, err
+end
+
+
+local function decode_shm(v)
+    local ok, value = pcall(decode, v)
+    if not ok then
+        return nil, "could not deserialize value after lua_shared_dict " ..
+                    "retrieval: " .. tostring(value)
+    end
+
+    return value
 end
 
 
@@ -496,10 +514,9 @@ local function get_shm_set_lru(self, key, shm_key, l1_serializer)
         return
     end
 
-    local value, err = decode(v)
+    local value, err = decode_shm(v)
     if err then
-        return nil, "could not deserialize value after lua_shared_dict " ..
-                    "retrieval: " .. err
+        return nil, err
     end
 
     if went_stale then
@@ -745,7 +762,8 @@ local function run_callback(self, key, shm_key, data, ttl, neg_ttl,
                                                   data, resurrect_ttl,
                                                   resurrect_ttl,
                                                   STALE_FLAG,
-                                                  shm_set_tries, l1_serializer)
+                                                  shm_set_tries, l1_serializer,
+                                                  nil, lock)
         if res_err then
             ngx_log(WARN, "could not resurrect stale data (", res_err, ")")
         end
@@ -778,7 +796,7 @@ local function run_callback(self, key, shm_key, data, ttl, neg_ttl,
     end
 
     data, err = set_shm_set_lru(self, key, shm_key, data, ttl, neg_ttl, nil,
-                                shm_set_tries, l1_serializer)
+                                shm_set_tries, l1_serializer, nil, lock)
     if err then
         return unlock_and_ret(lock, nil, err)
     end
@@ -964,11 +982,17 @@ function _M:renew(key, opts, cb, ...)
             end
 
             if ttl_left then
-                v = decode(v)
-                if not lock_err then
-                    return unlock_and_ret(lock, v, nil, ttl_left)
+                local value, err = decode_shm(v)
+                if err then
+                    if lock_err then
+                        return nil, err
+                    end
+                    return unlock_and_ret(lock, nil, err)
                 end
-                return v, nil, ttl_left
+                if not lock_err then
+                    return unlock_and_ret(lock, value, nil, ttl_left)
+                end
+                return value, nil, ttl_left
             end
         end
     end
@@ -1013,7 +1037,7 @@ function _M:renew(key, opts, cb, ...)
     local flags = set_version(0, version)
 
     data, err = set_shm_set_lru(self, key, namespaced_key, data, ttl, neg_ttl,
-                              flags, shm_set_tries, l1_serializer)
+                              flags, shm_set_tries, l1_serializer, nil, lock)
     if err then
         return unlock_and_ret(lock, nil, err)
     end
@@ -1398,10 +1422,9 @@ function _M:peek(key, stale)
         return
     end
 
-    local value, err = decode(v)
+    local value, err = decode_shm(v)
     if err then
-        return nil, "could not deserialize value after lua_shared_dict " ..
-                    "retrieval: " .. err
+        return nil, err
     end
 
     local flags = shmerr or 0
